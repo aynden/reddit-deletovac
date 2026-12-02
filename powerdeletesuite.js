@@ -1,5 +1,5 @@
 var pd = {
-  version: "1.5.0",
+  version: "1.5.1",
   bookmarkver: "1.4",
   editStrings: [
     "I love ice cream.",
@@ -213,34 +213,42 @@ var pd = {
     "https://raw.githubusercontent.com/aynden/reddit-deletovac/main",
   repoUrl: "https://github.com/aynden/reddit-deletovac",
   speedPresets: {
-    conservative: {
-      label: "Conservative — Safest (~30-40/min, longest pauses)",
-      readMinMs: 1000,
-      deleteMinMs: 1500,
-      editMinMs: 4200,
-      editInitialFloorMs: 4200,
-      editDeleteGapMs: 1200,
-      headerReserve: 12,
-      budgetUtilization: 0.65,
-      jitterMin: 0.85,
-      jitterMax: 1.4,
-      microPauseEveryMin: 25,
-      microPauseEveryMax: 45,
-      microPauseMinMs: 6000,
-      microPauseMaxMs: 12000,
-      maxBackoffMs: 90000,
+    burst: {
+      label:
+        "Burst & Wait (Recommended) — Uses ~98 req/10min quickly, then waits for reset",
+      burstMode: true,
+      readMinMs: 550,
+      deleteMinMs: 850,
+      editMinMs: 2200,
+      editInitialFloorMs: 2200,
+      editDeleteGapMs: 750,
+      headerReserve: 4,
+      smallWindowReserve: 2,
+      budgetUtilization: 0.96,
+      smallWindowUtilization: 0.98,
+      jitterMin: 0.82,
+      jitterMax: 1.22,
+      microPauseEveryMin: 55,
+      microPauseEveryMax: 85,
+      microPauseMinMs: 2500,
+      microPauseMaxMs: 5000,
+      maxBackoffMs: 60000,
     },
     balanced: {
-      label: "Balanced (Recommended) — Adaptive (~45-55/min)",
+      label:
+        "Balanced Steady — Spreads ~94% of Reddit's window smoothly without pauses",
+      burstMode: false,
       readMinMs: 700,
       deleteMinMs: 950,
       editMinMs: 2500,
       editInitialFloorMs: 2500,
       editDeleteGapMs: 900,
       headerReserve: 8,
-      budgetUtilization: 0.78,
+      smallWindowReserve: 2,
+      budgetUtilization: 0.85,
+      smallWindowUtilization: 0.96,
       jitterMin: 0.8,
-      jitterMax: 1.3,
+      jitterMax: 1.25,
       microPauseEveryMin: 35,
       microPauseEveryMax: 65,
       microPauseMinMs: 4000,
@@ -248,21 +256,46 @@ var pd = {
       maxBackoffMs: 60000,
     },
     fast: {
-      label: "Fast — Header-Paced (~55-75/min, stays under Reddit limits)",
+      label:
+        "Fast Steady — Spreads ~97% of Reddit's window tightly without pauses",
+      burstMode: false,
       readMinMs: 500,
       deleteMinMs: 650,
       editMinMs: 1800,
       editInitialFloorMs: 1800,
       editDeleteGapMs: 650,
       headerReserve: 5,
-      budgetUtilization: 0.88,
-      jitterMin: 0.8,
-      jitterMax: 1.2,
+      smallWindowReserve: 1,
+      budgetUtilization: 0.92,
+      smallWindowUtilization: 0.98,
+      jitterMin: 0.82,
+      jitterMax: 1.18,
       microPauseEveryMin: 60,
       microPauseEveryMax: 95,
       microPauseMinMs: 2500,
       microPauseMaxMs: 5500,
       maxBackoffMs: 60000,
+    },
+    conservative: {
+      label:
+        "Conservative Steady — Safest (~88% of Reddit's window, extra safety margin)",
+      burstMode: false,
+      readMinMs: 1000,
+      deleteMinMs: 1500,
+      editMinMs: 4200,
+      editInitialFloorMs: 4200,
+      editDeleteGapMs: 1200,
+      headerReserve: 12,
+      smallWindowReserve: 4,
+      budgetUtilization: 0.72,
+      smallWindowUtilization: 0.9,
+      jitterMin: 0.85,
+      jitterMax: 1.35,
+      microPauseEveryMin: 25,
+      microPauseEveryMax: 45,
+      microPauseMinMs: 6000,
+      microPauseMaxMs: 12000,
+      maxBackoffMs: 90000,
     },
   },
   rateLimiter: {
@@ -368,7 +401,7 @@ var pd = {
     },
     reset: function (presetKey) {
       this.cancelActiveSleep();
-      var key = pd.speedPresets[presetKey] ? presetKey : "balanced";
+      var key = pd.speedPresets[presetKey] ? presetKey : "burst";
       var preset = pd.speedPresets[key];
       this.state = {
         presetKey: key,
@@ -498,10 +531,15 @@ var pd = {
       if (resetRemainingSec !== null && resetRemainingSec <= 0) {
         return null;
       }
+      var windowSize =
+        h.used !== null && !isNaN(h.used)
+          ? Math.round(h.used + h.remaining)
+          : null;
       return {
         remaining: h.remaining,
         resetRemainingSec: resetRemainingSec,
         used: h.used,
+        windowSize: windowSize,
       };
     },
     computeDelay: function (channel) {
@@ -509,32 +547,54 @@ var pd = {
       var preset = st.preset;
       var now = Date.now();
       var base = st.channelDelays[channel] || preset.readMinMs;
+      var headerThrottled = false;
 
       // 1. Header-driven proactive pacing when Reddit exposes X-Ratelimit-*
       var live = this.getLiveHeaders();
       if (live && live.resetRemainingSec !== null) {
-        if (live.remaining <= preset.headerReserve) {
+        var isSmallWindow =
+          (live.windowSize !== null && live.windowSize <= 150) ||
+          (live.windowSize === null &&
+            live.remaining <= 100 &&
+            live.resetRemainingSec > 180);
+        var effectiveReserve = isSmallWindow
+          ? Math.min(preset.headerReserve, preset.smallWindowReserve || 2)
+          : preset.headerReserve;
+
+        if (live.remaining <= effectiveReserve) {
           var waitForReset =
             Math.ceil(live.resetRemainingSec * 1000) +
-            this.randomInt(2000, 5000);
+            this.randomInt(1500, 3500);
           return {
-            waitMs: Math.min(waitForReset, preset.maxBackoffMs * 4),
+            waitMs: Math.min(waitForReset, 650000),
             reason:
-              "API budget low (" +
+              "Reddit API budget used (" +
               Math.floor(live.remaining) +
-              " left) — waiting for Reddit window reset",
+              (live.windowSize ? "/" + live.windowSize : "") +
+              " left) — waiting for window reset",
           };
         }
-        var usable = Math.max(
-          1,
-          (live.remaining - preset.headerReserve) * preset.budgetUtilization
-        );
-        var headerPaceMs = (live.resetRemainingSec * 1000) / usable;
-        base = Math.max(base, Math.min(headerPaceMs, 15000));
+
+        if (!preset.burstMode) {
+          var utilization = isSmallWindow
+            ? preset.smallWindowUtilization || 0.96
+            : preset.budgetUtilization;
+          var usable = Math.max(
+            1,
+            (live.remaining - effectiveReserve) * utilization
+          );
+          var headerPaceMs = (live.resetRemainingSec * 1000) / usable;
+          if (headerPaceMs > base) {
+            headerThrottled = true;
+            base = Math.min(headerPaceMs, 15000);
+          }
+        }
       }
 
-      // 2. Apply human-like triangular jitter
-      var jitter = this.triangularJitter(preset.jitterMin, preset.jitterMax);
+      // 2. Apply human-like triangular jitter (zero-mean when already header-throttled so we don't waste budget)
+      var jitter = headerThrottled
+        ? this.triangularJitter(0.85, 1.15)
+        : this.triangularJitter(preset.jitterMin, preset.jitterMax);
       var targetGapMs = Math.round(base * jitter);
       var needMs = 0;
 
@@ -564,8 +624,10 @@ var pd = {
         needMs = Math.max(needEdit, needWriteForEdit);
       }
 
-      // 4. Periodic short human-like micro-pause during sustained writes
+      // 4. Periodic short human-like micro-pause during sustained fast writes
+      // Skip redundant micro-pauses when already spaced >= 3.5s apart by header pacing
       if (
+        base < 3500 &&
         (channel === "delete" || channel === "edit") &&
         st.writesSincePause >= st.nextMicroPauseAt
       ) {
@@ -897,18 +959,21 @@ var pd = {
         '<div id="pd__speed-section" class="pd__speed-section">' +
         '<label for="pd__speed-preset"><strong>Speed &amp; Safety Mode:</strong></label>' +
         '<select id="pd__speed-preset" name="pd__speed-preset">' +
-        '<option value="conservative">' +
-        pd.speedPresets.conservative.label +
+        '<option value="burst" selected>' +
+        pd.speedPresets.burst.label +
         "</option>" +
-        '<option value="balanced" selected>' +
+        '<option value="balanced">' +
         pd.speedPresets.balanced.label +
         "</option>" +
         '<option value="fast">' +
         pd.speedPresets.fast.label +
         "</option>" +
+        '<option value="conservative">' +
+        pd.speedPresets.conservative.label +
+        "</option>" +
         "</select>" +
         '<span class="pd__speed-hint">' +
-        "Adapts automatically to Reddit's X-Ratelimit headers, adds human-like jitter &amp; micro-pauses, fetches 100 items/page, and auto-retries 429s safely." +
+        "old.reddit.com caps sessions at ~100 requests / 10 min (Edit + Delete uses 2 req/item; Delete-only is 2&times; faster). Burst &amp; Wait uses ~98 req quickly then waits cleanly for Reddit's reset with zero 429s." +
         "</span>" +
         "</div>";
 
@@ -1032,7 +1097,7 @@ var pd = {
         isRemovingComments: $("#pd__comments").is(":checked"),
         isEditing: $("#pd__comments-edit").is(":checked"),
         editText: $("#pd__comments-edit-text").val(),
-        speedPreset: $("#pd__speed-preset").val() || "balanced",
+        speedPreset: $("#pd__speed-preset").val() || "burst",
       };
 
       pd.filters = {
@@ -2297,6 +2362,7 @@ var pd = {
         $("#pd__metric-budget").text(
           "API Budget: " +
             Math.floor(live.remaining) +
+            (live.windowSize ? "/" + live.windowSize : "") +
             " left (resets in " +
             Math.ceil(live.resetRemainingSec || 0) +
             "s)"
