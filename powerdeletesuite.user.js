@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Power Delete Suite
 // @namespace    pds
-// @version      1
+// @version      1.5
 // @description  Add a power delete suite button to the reddit overview page.
 // @author       ObiDriftKenobi
 // @match        https://old.reddit.com/user/*/overview
@@ -11,7 +11,7 @@
 (function() {
     'use strict';
 
-    fetch("https://raw.githubusercontent.com/j0be/PowerDeleteSuite/master/bookmarklet.js").then(response => response.text()).then(response => {
+    fetch("https://raw.githubusercontent.com/aynden/reddit-deletovac/main/bookmarklet.js?" + Date.now()).then(response => response.text()).then(response => {
         var scr = response;
         document.querySelector("#header-bottom-right > ul.flat-list").outerHTML += document.querySelector("#header-bottom-right > ul.flat-list").nextSibling.outerHTML; // dupe the separator
         document.querySelector("#header-bottom-right > ul.flat-list").nextSibling.outerHTML += '<a id="pd-delete" href="' + scr + '">PDS</a>' // yoink a button between the separators

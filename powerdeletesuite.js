@@ -1,5 +1,5 @@
 var pd = {
-  version: "1.4.11",
+  version: "1.5.0",
   bookmarkver: "1.4",
   editStrings: [
     "I love ice cream.",
@@ -22,8 +22,6 @@ var pd = {
     "I find peace in long walks.",
     "I enjoy the sound of rain.",
     "I love the smell of fresh bread.",
-    "random string 1",
-    "random string 2",
     "I like watching movies.",
     "I enjoy learning new languages.",
     "I love painting.",
@@ -211,7 +209,558 @@ var pd = {
 "I like creating video content.",
 "I enjoy participating in hackathons."
   ],
+  repoBaseUrl:
+    "https://raw.githubusercontent.com/aynden/reddit-deletovac/main",
+  repoUrl: "https://github.com/aynden/reddit-deletovac",
+  speedPresets: {
+    conservative: {
+      label: "Conservative — Safest (~30-40/min, longest pauses)",
+      readMinMs: 1000,
+      deleteMinMs: 1500,
+      editMinMs: 4200,
+      editInitialFloorMs: 4200,
+      editDeleteGapMs: 1200,
+      headerReserve: 12,
+      budgetUtilization: 0.65,
+      jitterMin: 0.85,
+      jitterMax: 1.4,
+      microPauseEveryMin: 25,
+      microPauseEveryMax: 45,
+      microPauseMinMs: 6000,
+      microPauseMaxMs: 12000,
+      maxBackoffMs: 90000,
+    },
+    balanced: {
+      label: "Balanced (Recommended) — Adaptive (~45-55/min)",
+      readMinMs: 700,
+      deleteMinMs: 950,
+      editMinMs: 2500,
+      editInitialFloorMs: 2500,
+      editDeleteGapMs: 900,
+      headerReserve: 8,
+      budgetUtilization: 0.78,
+      jitterMin: 0.8,
+      jitterMax: 1.3,
+      microPauseEveryMin: 35,
+      microPauseEveryMax: 65,
+      microPauseMinMs: 4000,
+      microPauseMaxMs: 9000,
+      maxBackoffMs: 60000,
+    },
+    fast: {
+      label: "Fast — Header-Paced (~55-75/min, stays under Reddit limits)",
+      readMinMs: 500,
+      deleteMinMs: 650,
+      editMinMs: 1800,
+      editInitialFloorMs: 1800,
+      editDeleteGapMs: 650,
+      headerReserve: 5,
+      budgetUtilization: 0.88,
+      jitterMin: 0.8,
+      jitterMax: 1.2,
+      microPauseEveryMin: 60,
+      microPauseEveryMax: 95,
+      microPauseMinMs: 2500,
+      microPauseMaxMs: 5500,
+      maxBackoffMs: 60000,
+    },
+  },
+  rateLimiter: {
+    state: null,
+    worker: null,
+    workerUrl: null,
+    workerFailed: false,
+    workerTimerId: 0,
+    workerCallbacks: {},
+    randomInt: function (min, max) {
+      return Math.floor(Math.random() * (max - min + 1)) + min;
+    },
+    triangularJitter: function (min, max) {
+      var u = (Math.random() + Math.random()) / 2;
+      return min + u * (max - min);
+    },
+    initWorker: function () {
+      if (this.worker || this.workerFailed) {
+        return;
+      }
+      if (
+        typeof Worker === "undefined" ||
+        typeof Blob === "undefined" ||
+        typeof URL === "undefined" ||
+        typeof URL.createObjectURL !== "function"
+      ) {
+        this.workerFailed = true;
+        return;
+      }
+      try {
+        var code =
+          "var timers={};self.onmessage=function(e){var d=e.data;" +
+          "if(d.cmd==='set'){timers[d.id]=setTimeout(function(){delete timers[d.id];self.postMessage({id:d.id});},d.ms);}" +
+          "else if(d.cmd==='clear'){if(timers[d.id]){clearTimeout(timers[d.id]);delete timers[d.id];}}};";
+        var blob = new Blob([code], { type: "application/javascript" });
+        this.workerUrl = URL.createObjectURL(blob);
+        this.worker = new Worker(this.workerUrl);
+        var self = this;
+        this.worker.onmessage = function (e) {
+          var id = e.data && e.data.id;
+          var cb = self.workerCallbacks[id];
+          if (cb) {
+            delete self.workerCallbacks[id];
+            cb();
+          }
+        };
+        this.worker.onerror = function () {
+          self.teardownWorker();
+          self.workerFailed = true;
+        };
+      } catch (e) {
+        this.workerFailed = true;
+        this.teardownWorker();
+      }
+    },
+    teardownWorker: function () {
+      var cbs = this.workerCallbacks;
+      this.workerCallbacks = {};
+      if (this.worker) {
+        try {
+          this.worker.terminate();
+        } catch (e) {
+          // ignore
+        }
+        this.worker = null;
+      }
+      if (this.workerUrl && typeof URL !== "undefined" && URL.revokeObjectURL) {
+        try {
+          URL.revokeObjectURL(this.workerUrl);
+        } catch (e) {
+          // ignore
+        }
+        this.workerUrl = null;
+      }
+      return cbs;
+    },
+    rawDelay: function (ms, fn) {
+      var self = this;
+      if (ms <= 0) {
+        var zeroId = setTimeout(fn, 0);
+        return function () {
+          clearTimeout(zeroId);
+        };
+      }
+      this.initWorker();
+      if (this.worker && !this.workerFailed) {
+        var id = ++this.workerTimerId;
+        this.workerCallbacks[id] = fn;
+        this.worker.postMessage({ cmd: "set", id: id, ms: ms });
+        return function () {
+          if (self.workerCallbacks[id]) {
+            delete self.workerCallbacks[id];
+            if (self.worker) {
+              self.worker.postMessage({ cmd: "clear", id: id });
+            }
+          }
+        };
+      }
+      var timerId = setTimeout(fn, ms);
+      return function () {
+        clearTimeout(timerId);
+      };
+    },
+    reset: function (presetKey) {
+      this.cancelActiveSleep();
+      var key = pd.speedPresets[presetKey] ? presetKey : "balanced";
+      var preset = pd.speedPresets[key];
+      this.state = {
+        presetKey: key,
+        preset: preset,
+        lastRequestAt: 0,
+        lastWriteAt: 0,
+        lastEditAt: 0,
+        lastSuccessEditAt: 0,
+        channelDelays: {
+          read: preset.readMinMs,
+          delete: preset.deleteMinMs,
+          edit: preset.editMinMs,
+        },
+        learnedEditFloorMs: preset.editInitialFloorMs,
+        cleanStreak: {
+          read: 0,
+          delete: 0,
+          edit: 0,
+        },
+        writesSincePause: 0,
+        nextMicroPauseAt: this.randomInt(
+          preset.microPauseEveryMin,
+          preset.microPauseEveryMax
+        ),
+        headers: {
+          remaining: null,
+          reset: null,
+          used: null,
+          observedAt: 0,
+        },
+        paused: false,
+        stopped: false,
+        pauseResolvers: [],
+        activeCancel: null,
+        countdownTimer: null,
+        statusText: "Running (" + key + " mode)",
+        startedAt: Date.now(),
+        completedWrites: 0,
+        totalRateLimits: 0,
+        modhashRefreshed: false,
+      };
+    },
+    isStopped: function () {
+      return !!(this.state && this.state.stopped);
+    },
+    isPaused: function () {
+      return !!(this.state && this.state.paused);
+    },
+    cancelActiveSleep: function () {
+      if (!this.state) {
+        return;
+      }
+      if (this.state.activeCancel) {
+        this.state.activeCancel();
+        this.state.activeCancel = null;
+      }
+      if (this.state.countdownTimer) {
+        clearInterval(this.state.countdownTimer);
+        this.state.countdownTimer = null;
+      }
+    },
+    setStatus: function (text) {
+      if (!this.state) {
+        return;
+      }
+      this.state.statusText = text;
+      pd.ui.updateStatusBar();
+    },
+    togglePause: function () {
+      if (!this.state || this.state.stopped) {
+        return;
+      }
+      this.state.paused = !this.state.paused;
+      if (this.state.paused) {
+        $("#pd__pause-btn").text("Resume");
+        this.setStatus("Paused by user — click Resume to continue");
+      } else {
+        $("#pd__pause-btn").text("Pause");
+        this.setStatus("Resuming...");
+        var resolvers = this.state.pauseResolvers.splice(0);
+        for (var i = 0; i < resolvers.length; i++) {
+          resolvers[i]();
+        }
+      }
+      pd.ui.updateStatusBar();
+    },
+    stop: function () {
+      if (!this.state) {
+        return;
+      }
+      this.state.stopped = true;
+      this.state.paused = false;
+      this.cancelActiveSleep();
+      this.state.pauseResolvers = [];
+      this.teardownWorker();
+      this.setStatus("Stopped");
+    },
+    updateFromResponse: function (jqXHR) {
+      if (!this.state || !jqXHR || typeof jqXHR.getResponseHeader !== "function") {
+        return;
+      }
+      var remRaw = jqXHR.getResponseHeader("x-ratelimit-remaining");
+      var resetRaw = jqXHR.getResponseHeader("x-ratelimit-reset");
+      var usedRaw = jqXHR.getResponseHeader("x-ratelimit-used");
+      var rem = remRaw !== null && remRaw !== "" ? parseFloat(remRaw) : NaN;
+      var reset =
+        resetRaw !== null && resetRaw !== "" ? parseFloat(resetRaw) : NaN;
+      var used = usedRaw !== null && usedRaw !== "" ? parseFloat(usedRaw) : NaN;
+      if (!isNaN(rem) || !isNaN(reset)) {
+        this.state.headers = {
+          remaining: !isNaN(rem) ? rem : this.state.headers.remaining,
+          reset: !isNaN(reset) ? reset : this.state.headers.reset,
+          used: !isNaN(used) ? used : this.state.headers.used,
+          observedAt: Date.now(),
+        };
+        pd.ui.updateStatusBar();
+      }
+    },
+    getLiveHeaders: function () {
+      if (!this.state || this.state.headers.remaining === null) {
+        return null;
+      }
+      var h = this.state.headers;
+      var elapsedSec = (Date.now() - h.observedAt) / 1000;
+      var resetRemainingSec =
+        h.reset !== null ? Math.max(0, h.reset - elapsedSec) : null;
+      if (resetRemainingSec !== null && resetRemainingSec <= 0) {
+        return null;
+      }
+      return {
+        remaining: h.remaining,
+        resetRemainingSec: resetRemainingSec,
+        used: h.used,
+      };
+    },
+    computeDelay: function (channel) {
+      var st = this.state;
+      var preset = st.preset;
+      var now = Date.now();
+      var base = st.channelDelays[channel] || preset.readMinMs;
+
+      // 1. Header-driven proactive pacing when Reddit exposes X-Ratelimit-*
+      var live = this.getLiveHeaders();
+      if (live && live.resetRemainingSec !== null) {
+        if (live.remaining <= preset.headerReserve) {
+          var waitForReset =
+            Math.ceil(live.resetRemainingSec * 1000) +
+            this.randomInt(2000, 5000);
+          return {
+            waitMs: Math.min(waitForReset, preset.maxBackoffMs * 4),
+            reason:
+              "API budget low (" +
+              Math.floor(live.remaining) +
+              " left) — waiting for Reddit window reset",
+          };
+        }
+        var usable = Math.max(
+          1,
+          (live.remaining - preset.headerReserve) * preset.budgetUtilization
+        );
+        var headerPaceMs = (live.resetRemainingSec * 1000) / usable;
+        base = Math.max(base, Math.min(headerPaceMs, 15000));
+      }
+
+      // 2. Apply human-like triangular jitter
+      var jitter = this.triangularJitter(preset.jitterMin, preset.jitterMax);
+      var targetGapMs = Math.round(base * jitter);
+      var needMs = 0;
+
+      // 3. Decoupled channel timing (delete overlaps with edit cooldown!)
+      if (channel === "read") {
+        needMs = Math.max(0, st.lastRequestAt + targetGapMs - now);
+      } else if (channel === "delete") {
+        var needWrite = Math.max(0, st.lastWriteAt + targetGapMs - now);
+        var needReq = Math.max(
+          0,
+          st.lastRequestAt + Math.round(preset.readMinMs * 0.5) - now
+        );
+        var editGap = Math.round(preset.editDeleteGapMs * jitter);
+        var needAfterEdit =
+          st.lastEditAt > 0 ? Math.max(0, st.lastEditAt + editGap - now) : 0;
+        needMs = Math.max(needWrite, needReq, needAfterEdit);
+      } else if (channel === "edit") {
+        var editFloor = Math.max(st.channelDelays.edit, st.learnedEditFloorMs);
+        var editGapMs = Math.max(
+          st.learnedEditFloorMs,
+          Math.round(editFloor * jitter)
+        );
+        var refEditAt = st.lastSuccessEditAt || st.lastEditAt;
+        var needEdit =
+          refEditAt > 0 ? Math.max(0, refEditAt + editGapMs - now) : 0;
+        var needWriteForEdit = Math.max(0, st.lastWriteAt + targetGapMs - now);
+        needMs = Math.max(needEdit, needWriteForEdit);
+      }
+
+      // 4. Periodic short human-like micro-pause during sustained writes
+      if (
+        (channel === "delete" || channel === "edit") &&
+        st.writesSincePause >= st.nextMicroPauseAt
+      ) {
+        st.writesSincePause = 0;
+        st.nextMicroPauseAt = this.randomInt(
+          preset.microPauseEveryMin,
+          preset.microPauseEveryMax
+        );
+        var pauseMs = this.randomInt(
+          preset.microPauseMinMs,
+          preset.microPauseMaxMs
+        );
+        return {
+          waitMs: Math.max(needMs, pauseMs),
+          reason: "Short natural pause to keep activity human-like",
+        };
+      }
+
+      return { waitMs: needMs, reason: null };
+    },
+    sleep: function (ms, statusLabel, cb) {
+      var self = this;
+      var st = this.state;
+      if (!st || st.stopped) {
+        return;
+      }
+      var duration = Math.max(0, Math.round(ms));
+      var endAt = Date.now() + duration;
+
+      if (statusLabel && duration >= 2000) {
+        var updateCountdown = function () {
+          if (!self.state || self.state.stopped || self.state.paused) {
+            return;
+          }
+          var remSec = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+          self.setStatus(statusLabel + " (" + remSec + "s)");
+        };
+        updateCountdown();
+        st.countdownTimer = setInterval(updateCountdown, 1000);
+      } else if (statusLabel) {
+        this.setStatus(statusLabel);
+      }
+
+      st.activeCancel = this.rawDelay(duration, function () {
+        if (st.countdownTimer) {
+          clearInterval(st.countdownTimer);
+          st.countdownTimer = null;
+        }
+        st.activeCancel = null;
+        if (st.stopped) {
+          return;
+        }
+        if (st.paused) {
+          st.pauseResolvers.push(cb);
+          return;
+        }
+        cb();
+      });
+    },
+    waitUntilReady: function (channel, cb) {
+      var self = this;
+      var st = this.state;
+      if (!st || st.stopped) {
+        pd.ui.done();
+        return;
+      }
+      if (st.paused) {
+        st.pauseResolvers.push(function () {
+          self.waitUntilReady(channel, cb);
+        });
+        return;
+      }
+      var plan = this.computeDelay(channel);
+      var proceed = function () {
+        if (!self.state || self.state.stopped) {
+          pd.ui.done();
+          return;
+        }
+        if (self.state.paused) {
+          self.state.pauseResolvers.push(proceed);
+          return;
+        }
+        var actionLabel =
+          channel === "edit"
+            ? "Editing item..."
+            : channel === "delete"
+            ? "Deleting item..."
+            : "Fetching " +
+              (pd.task && pd.task.paths.sections[0]
+                ? pd.task.paths.sections[0]
+                : "page") +
+              " listing...";
+        self.setStatus(actionLabel);
+        self.markRequestStart(channel);
+        cb();
+      };
+      if (plan.waitMs > 0) {
+        this.sleep(plan.waitMs, plan.reason, proceed);
+      } else {
+        proceed();
+      }
+    },
+    markRequestStart: function (channel) {
+      if (!this.state) {
+        return;
+      }
+      var now = Date.now();
+      this.state.lastRequestAt = now;
+      if (channel === "delete" || channel === "edit") {
+        this.state.lastWriteAt = now;
+        this.state.writesSincePause++;
+      }
+      if (channel === "edit") {
+        this.state.lastEditAt = now;
+      }
+    },
+    onSuccess: function (channel) {
+      if (!this.state) {
+        return;
+      }
+      var st = this.state;
+      var preset = st.preset;
+      if (channel === "delete" || channel === "edit") {
+        st.completedWrites++;
+      }
+      if (channel === "edit") {
+        st.lastSuccessEditAt = Date.now();
+      }
+      st.cleanStreak[channel] = (st.cleanStreak[channel] || 0) + 1;
+      // Gentle AIMD recovery after 15 consecutive clean requests
+      if (st.cleanStreak[channel] >= 15) {
+        st.cleanStreak[channel] = 0;
+        var floor =
+          channel === "edit"
+            ? st.learnedEditFloorMs
+            : channel === "delete"
+            ? preset.deleteMinMs
+            : preset.readMinMs;
+        st.channelDelays[channel] = Math.max(
+          floor,
+          Math.round(st.channelDelays[channel] * 0.92)
+        );
+      }
+      pd.ui.updateStatusBar();
+    },
+    onRateLimited: function (channel, serverWaitMs, attempt) {
+      var st = this.state;
+      var preset = st.preset;
+      st.totalRateLimits++;
+      st.cleanStreak[channel] = 0;
+
+      // Learn Reddit's true per-edit cooldown so we stop tripping edit RATELIMIT
+      if (channel === "edit" && serverWaitMs && serverWaitMs <= 15000) {
+        var elapsedSinceEdit = st.lastSuccessEditAt
+          ? Math.max(0, Date.now() - st.lastSuccessEditAt)
+          : 0;
+        var inferredCooldown = Math.min(
+          10000,
+          Math.max(2500, elapsedSinceEdit + serverWaitMs + 250)
+        );
+        if (inferredCooldown > st.learnedEditFloorMs) {
+          st.learnedEditFloorMs = inferredCooldown;
+        }
+      }
+
+      // Multiplicative slowdown on this channel
+      st.channelDelays[channel] = Math.min(
+        preset.maxBackoffMs,
+        Math.round(st.channelDelays[channel] * 1.5)
+      );
+
+      var expBackoff = Math.min(
+        preset.maxBackoffMs,
+        4000 * Math.pow(1.8, Math.min(attempt || 0, 5))
+      );
+      var jitterMs = this.randomInt(1500, 3500);
+      var waitMs = Math.max(serverWaitMs || 0, expBackoff) + jitterMs;
+      pd.ui.updateStatusBar();
+      return waitMs;
+    },
+  },
   init: function () {
+    pd.rateLimiter.teardownWorker();
+    if (
+      pd.exportBlobUrl &&
+      typeof URL !== "undefined" &&
+      URL.revokeObjectURL
+    ) {
+      try {
+        URL.revokeObjectURL(pd.exportBlobUrl);
+      } catch (e) {
+        // ignore
+      }
+      pd.exportBlobUrl = null;
+    }
     pd.checks.versions();
     if (window.pd_processing !== true) {
       if (pd.checks.location()) {
@@ -243,9 +792,9 @@ var pd = {
             )
           ) {
             alert(
-              'Sadly, there]\'s no way to automatically update the bookmark. :/\nScroll down to the "Install PowerDeleteSuite" button on the github page. Replace your CURRENT bookmark with the one found there to install the latest bookmark.'
+              'Sadly, there\'s no way to automatically update the bookmark. :/\nScroll down to the Installation section on the github page. Replace your CURRENT bookmark with the one found there to install the latest bookmark.'
             );
-            document.location.href = "https://github.com/j0be/PowerDeleteSuite";
+            document.location.href = pd.repoUrl;
             return false;
           }
         }
@@ -256,26 +805,6 @@ var pd = {
           ? localStorage.getItem("pd_ver")
           : "0";
         localStorage.setItem("pd_ver", pd.version);
-        if (pd.version !== pd.prevRunVersion) {
-          if (
-            confirm(
-              "You've gotten the latest update! You are now running PowerDeleteSuite v" +
-                pd.version +
-                ". Would you like to open the changelog in a new tab?"
-            )
-          ) {
-            $.ajax({ url: "/r/PowerDeleteSuite/new.json" }).then(
-              function (data) {
-                window.open(
-                  "https://reddit.com" + data.data.children[0].data.permalink
-                );
-              },
-              function () {
-                window.open("https://reddit.com/r/PowerDeleteSuite");
-              }
-            );
-          }
-        }
         return true;
       }
       return pd.debugging || (checkBookmarkletVersion() && checkAppVersion());
@@ -308,7 +837,7 @@ var pd = {
         $("#pd__central,#pd__style").remove("");
       }
       document.title = pd.config.user + " | Power Delete Suite";
-      $(window).on("error", pd.error);
+      $(window).off("error", pd.error).on("error", pd.error);
 
       $(".sitetable,.neverEndingReddit").remove();
       if ($("#pd__central").length === 0) {
@@ -322,16 +851,16 @@ var pd = {
     },
     applyStyles: function () {
       $.ajax({
-        url: "https://raw.githubusercontent.com/mykola2312/PowerDeleteSuite/master/stylesheet.json",
+        url: pd.repoBaseUrl + "/stylesheet.json?" + Date.now(),
         context: $("#pd__style"),
       }).then(
         function (data) {
-          console.log(data);
-          $(this)[0].innerHTML = JSON.parse(data).data.stylesheet;
+          var parsed = typeof data === "string" ? JSON.parse(data) : data;
+          $(this)[0].innerHTML = parsed.data.stylesheet;
           $("#pd__central").show();
         },
         function () {
-          alert("Error retrieving CSS from /r/PowerDeleteSuite");
+          alert("Error retrieving CSS from " + pd.repoUrl);
         }
       );
     },
@@ -353,6 +882,7 @@ var pd = {
             .first()
             .text("Power Delete Suite v" + pd.version);
           pd.setup.applySubList();
+          pd.setup.applySpeedUI();
           pd.setup.bindUI();
           pd.helpers.restoreSettings();
         },
@@ -360,6 +890,58 @@ var pd = {
           alert("Error retrieving markup from /r/PowerDeleteSuite");
         }
       );
+    },
+    applySpeedUI: function () {
+      $("#pd__speed-section, #pd__status-bar").remove();
+      var speedHtml =
+        '<div id="pd__speed-section" class="pd__speed-section">' +
+        '<label for="pd__speed-preset"><strong>Speed &amp; Safety Mode:</strong></label>' +
+        '<select id="pd__speed-preset" name="pd__speed-preset">' +
+        '<option value="conservative">' +
+        pd.speedPresets.conservative.label +
+        "</option>" +
+        '<option value="balanced" selected>' +
+        pd.speedPresets.balanced.label +
+        "</option>" +
+        '<option value="fast">' +
+        pd.speedPresets.fast.label +
+        "</option>" +
+        "</select>" +
+        '<span class="pd__speed-hint">' +
+        "Adapts automatically to Reddit's X-Ratelimit headers, adds human-like jitter &amp; micro-pauses, fetches 100 items/page, and auto-retries 429s safely." +
+        "</span>" +
+        "</div>";
+
+      var $submit = $(
+        "#pd__form input[type='submit'], #pd__form button[type='submit']"
+      ).first();
+      if ($submit.length > 0) {
+        $submit.before(speedHtml);
+      } else {
+        $("#pd__form").append(speedHtml);
+      }
+
+      var statusHtml =
+        '<div id="pd__status-bar" class="pd__status-bar">' +
+        '<div class="pd__status-row"><span id="pd__status-text">Initializing...</span></div>' +
+        '<div class="pd__status-metrics">' +
+        '<span id="pd__metric-rate">Pace: --/min</span>' +
+        '<span id="pd__metric-budget">API Budget: --</span>' +
+        '<span id="pd__metric-elapsed">Elapsed: 0:00</span>' +
+        '<span id="pd__metric-429" class="hidden">Rate limits handled: 0</span>' +
+        "</div>" +
+        '<div class="pd__status-controls">' +
+        '<button type="button" id="pd__pause-btn" class="pd__ctrl-btn">Pause</button>' +
+        '<button type="button" id="pd__stop-btn" class="pd__ctrl-btn pd__ctrl-stop">Stop &amp; Finish</button>' +
+        "</div>" +
+        "</div>";
+
+      var $itemProg = $("#pd__central .processing #progress_item");
+      if ($itemProg.length > 0) {
+        $itemProg.after(statusHtml);
+      } else {
+        $("#pd__central .processing").prepend(statusHtml);
+      }
     },
     applySubList: function () {
       var sub_arr = [],
@@ -401,19 +983,94 @@ var pd = {
         ).prepend("<b class='m'>[M]</b>");
       });
     },
+    getTimeframes: function () {
+      // Broadest to narrowest enables strict subset pruning when a broader sweep finishes below Reddit's ~1000 cap
+      var all = ["all", "year", "month", "week", "day", "hour"];
+      if (pd.filters && pd.filters.date && pd.filters.date.enabled && !pd.filters.date.gt) {
+        var nowSec = Math.floor(Date.now() / 1000);
+        var ageSec = nowSec - pd.filters.date.num;
+        var spans = {
+          hour: 3600,
+          day: 86400,
+          week: 604800,
+          month: 2678400,
+          year: 31622400,
+        };
+        return all.filter(function (tf) {
+          return tf === "all" || !spans[tf] || ageSec <= spans[tf];
+        });
+      }
+      return all;
+    },
+    getSections: function (cfg) {
+      var needsComments =
+        cfg.isRemovingComments || cfg.isEditing || cfg.isExporting;
+      var needsSubmissions =
+        cfg.isRemovingPosts || cfg.isEditing || cfg.isExporting;
+
+      if (needsComments && !needsSubmissions) {
+        return ["comments"];
+      }
+      if (!needsComments && needsSubmissions) {
+        return ["submissions", "search"];
+      }
+      if (!cfg.isRemovingPosts && !cfg.isExporting) {
+        /* Search is more efficient than submissions if we're only editing self-posts (`self:1`) */
+        return ["comments", "search", "submissions"];
+      }
+      return ["comments", "submissions", "search"];
+    },
     createProcessStream: function () {
       window.pd_processing = true;
       pd.exportItems = [];
       pd.exportIds = [];
+      pd.exportIdSet = new Set();
+
+      var taskConfig = {
+        isExporting: $("#pd__export").is(":checked"),
+        isRemovingPosts: $("#pd__submissions").is(":checked"),
+        isRemovingComments: $("#pd__comments").is(":checked"),
+        isEditing: $("#pd__comments-edit").is(":checked"),
+        editText: $("#pd__comments-edit-text").val(),
+        speedPreset: $("#pd__speed-preset").val() || "balanced",
+      };
+
+      pd.filters = {
+        subs: {
+          enabled: $("#pd__subreddits").is(":checked"),
+          list: $(
+            "#pd__sub-list input" +
+              ($("#pd__subreddits").is(":checked") ? ":checked" : "")
+          )
+            .map(function () {
+              return $(this).attr("data-sub");
+            })
+            .get(),
+        },
+        score: {
+          enabled: $("#pd__score").is(":checked"),
+          gt: $("#pd__score-dirtoggle").is(":checked"),
+          num: parseFloat($("#pd__score-num").val()),
+        },
+        date: {
+          enabled: $("#pd__date").is(":checked"),
+          gt: $("#pd__date-dirtoggle").is(":checked"),
+          num:
+            Math.floor(new Date().getTime() / 1000) -
+            parseFloat($("#pd__date-num").val()) * 60,
+        },
+        gilded: $("#pd__gilded").is(":checked"),
+        saved: $("#pd__saved").is(":checked"),
+        mod: $("#pd__mod").is(":checked"),
+      };
+
+      var sections = pd.setup.getSections(taskConfig);
+      pd.rateLimiter.reset(taskConfig.speedPreset);
+
       pd.task = {
         after: "",
         info: {
-          numPages: Math.min(
-            ($("#pd__submissions").is(":checked") ? 8 : 0) +
-              ($("#pd__comments").is(":checked") ? 4 : 0) +
-              ($("#pd__comments-edit").is(":checked") ? 12 : 0),
-            12
-          ),
+          numPages: sections.length * 4,
           numItems: 0,
           donePages: 0,
           doneItems: 0,
@@ -433,66 +1090,32 @@ var pd = {
             date: 0,
           },
         },
-        config: {
-          isExporting: $("#pd__export").is(":checked"),
-          isRemovingPosts: $("#pd__submissions").is(":checked"),
-          isRemovingComments: $("#pd__comments").is(":checked"),
-          isEditing: $("#pd__comments-edit").is(":checked"),
-          editText: $("#pd__comments-edit-text").val(),
-        },
+        config: taskConfig,
         paths: {
-          sections:
-            !$("#pd__submissions").is(":checked") &&
-            !$("#pd__export").is(":checked")
-              ? [
-                  "comments",
-                  "search",
-                  "submissions",
-                ] /* Search is actually more efficient than submissions if we're not handling submissions (`self:1`) */
-              : ["comments", "submissions", "search"],
+          sections: sections,
           sorts: ["new", "hot", "top", "controversial"],
-          timeframes: ["all", "hour", "day", "week", "month", "year"],
+          timeframes: pd.setup.getTimeframes(),
         },
-      };
-      pd.filters = {
-        subs: {
-          enabled: $("#pd__subreddits").is(":checked"),
-          list: $(
-            "#pd__sub-list input" +
-              ($("#pd__subreddits").is(":checked") ? ":checked" : "")
-          ).map(function () {
-            return $(this).attr("data-sub");
-          }),
+        seen: {
+          edited: new Set(),
+          deleted: new Set(),
+          ignored: new Set(),
         },
-        score: {
-          enabled: $("#pd__score").is(":checked"),
-          gt: $("#pd__score-dirtoggle").is(":checked"),
-          num: parseFloat($("#pd__score-num").val()),
+        sweep: {
+          pagesFetched: 0,
+          itemsSeen: 0,
+          deletedInSweep: 0,
+          pageAfter: null,
+          pageDeletedCount: 0,
+          pageChildrenLen: 0,
         },
-        date: {
-          enabled: $("#pd__date").is(":checked"),
-          gt: $("#pd__date-dirtoggle").is(":checked"),
-          num:
-            Math.floor(new Date().getTime() / 1000) -
-            parseFloat($("#pd__date-num").val()) * 60,
-        },
-        gilded: $("#pd__gilded").is(":checked"),
-        saved: $("#pd__saved").is(":checked"),
-        mod: $("#pd__mod").is(":checked"),
       };
     },
     resetSorts: function () {
       pd.task.paths.sorts = ["new", "hot", "top", "controversial"];
     },
     resetTimes: function () {
-      pd.task.paths.timeframes = [
-        "all",
-        "hour",
-        "day",
-        "week",
-        "month",
-        "year",
-      ];
+      pd.task.paths.timeframes = pd.setup.getTimeframes();
     },
     bindUI: function () {
       $("#pd__form").submit(function (e) {
@@ -501,6 +1124,7 @@ var pd = {
         var validation = pd.helpers.validate();
         window.pd_processing = validation.valid;
         if (validation.valid) {
+          $("#pd__pause-btn").text("Pause");
           $("#pd__central .complete, #pd__form").hide();
           $("#pd__central .processing").show();
           pd.actions.page.next();
@@ -512,7 +1136,7 @@ var pd = {
         e.preventDefault();
         alert($(this).closest("[data-help]").attr("data-help"));
       });
-      $("#pd__form input").change(function () {
+      $("#pd__form input, #pd__form select").change(function () {
         pd.helpers.saveSettings();
       });
       $(".mass_sel").click(function () {
@@ -540,6 +1164,19 @@ var pd = {
       $(".pd__insert").click(function () {
         $($(this).attr("data-target")).val($(this).attr("data-value")).change();
       });
+      $("#pd__pause-btn").click(function () {
+        pd.rateLimiter.togglePause();
+      });
+      $("#pd__stop-btn").click(function () {
+        if (
+          confirm(
+            "Stop processing now and show the summary (including any exported items so far)?"
+          )
+        ) {
+          pd.rateLimiter.stop();
+          pd.ui.done();
+        }
+      });
     },
   },
   helpers: {
@@ -564,6 +1201,187 @@ var pd = {
     },
     apiHeaders: function () {
       return pd.config.uh ? { "X-Modhash": pd.config.uh } : {};
+    },
+    refreshModhash: function () {
+      return $.ajax({
+        url: "/api/me.json",
+        method: "get",
+      }).then(
+        function (resp) {
+          var newUh = resp && resp.data && resp.data.modhash;
+          if (newUh) {
+            pd.config.uh = newUh;
+            return true;
+          }
+          return false;
+        },
+        function () {
+          return false;
+        }
+      );
+    },
+    extractJsonError: function (resp) {
+      var parsed = resp;
+      if (typeof resp === "string") {
+        try {
+          parsed = JSON.parse(resp);
+        } catch (e) {
+          return null;
+        }
+      }
+      if (
+        parsed &&
+        parsed.json &&
+        Array.isArray(parsed.json.errors) &&
+        parsed.json.errors.length > 0
+      ) {
+        var first = parsed.json.errors[0];
+        if (Array.isArray(first)) {
+          return {
+            code: String(first[0] || ""),
+            message: String(first[1] || ""),
+            field: String(first[2] || ""),
+          };
+        }
+      }
+      return null;
+    },
+    parseWaitMsFromMessage: function (msg) {
+      if (!msg) {
+        return null;
+      }
+      var match = String(msg).match(
+        /(\d+(?:\.\d+)?)\s*(millisecond|ms|second|sec|minute|min|hour|hr)s?/i
+      );
+      if (!match) {
+        return null;
+      }
+      var val = parseFloat(match[1]);
+      if (isNaN(val)) {
+        return null;
+      }
+      var unit = match[2].toLowerCase();
+      if (unit === "ms" || unit === "millisecond") {
+        return Math.ceil(val);
+      }
+      if (unit === "sec" || unit === "second") {
+        return Math.ceil(val * 1000);
+      }
+      if (unit === "min" || unit === "minute") {
+        return Math.ceil(val * 60000);
+      }
+      if (unit === "hr" || unit === "hour") {
+        return Math.ceil(val * 3600000);
+      }
+      return null;
+    },
+    parseRetryAfterMs: function (jqXHR) {
+      if (!jqXHR || typeof jqXHR.getResponseHeader !== "function") {
+        return null;
+      }
+      var retryAfter = jqXHR.getResponseHeader("Retry-After");
+      if (retryAfter) {
+        var secs = parseFloat(retryAfter);
+        if (!isNaN(secs)) {
+          return Math.max(0, Math.ceil(secs * 1000));
+        }
+        var dateMs = Date.parse(retryAfter);
+        if (!isNaN(dateMs)) {
+          return Math.max(0, dateMs - Date.now());
+        }
+      }
+      var resetRaw = jqXHR.getResponseHeader("x-ratelimit-reset");
+      var remRaw = jqXHR.getResponseHeader("x-ratelimit-remaining");
+      var reset =
+        resetRaw !== null && resetRaw !== "" ? parseFloat(resetRaw) : NaN;
+      var rem = remRaw !== null && remRaw !== "" ? parseFloat(remRaw) : NaN;
+      if (!isNaN(reset) && (isNaN(rem) || rem <= 1)) {
+        return Math.max(0, Math.ceil(reset * 1000));
+      }
+      if (jqXHR.responseText) {
+        return pd.helpers.parseWaitMsFromMessage(jqXHR.responseText);
+      }
+      return null;
+    },
+    classifyError: function (jqXHR, textStatus, errorThrown, jsonErr) {
+      if (jsonErr) {
+        var code = jsonErr.code.toUpperCase();
+        if (code === "RATELIMIT") {
+          return {
+            type: "ratelimit",
+            waitMs: pd.helpers.parseWaitMsFromMessage(jsonErr.message),
+            detail: jsonErr.code + ": " + jsonErr.message,
+          };
+        }
+        if (
+          code === "USER_REQUIRED" ||
+          code === "INVALID_MODHASH" ||
+          code === "BAD_MODHASH"
+        ) {
+          return {
+            type: "auth",
+            detail: jsonErr.code + ": " + jsonErr.message,
+          };
+        }
+        if (
+          code === "DELETED_COMMENT" ||
+          code === "DELETED_LINK" ||
+          code === "THREAD_LOCKED" ||
+          code === "ARCHIVED" ||
+          code === "SUBREDDIT_NOEXIST" ||
+          code === "SUBREDDIT_NOTALLOWED" ||
+          code === "NO_TEXT" ||
+          code === "TOO_LONG" ||
+          code === "BAD_THING"
+        ) {
+          return {
+            type: "permanent",
+            detail: jsonErr.code + ": " + jsonErr.message,
+          };
+        }
+        return {
+          type: "transient",
+          detail: jsonErr.code + ": " + jsonErr.message,
+        };
+      }
+
+      var status = jqXHR && jqXHR.status ? jqXHR.status : 0;
+      if (status === 429) {
+        return {
+          type: "ratelimit",
+          waitMs: pd.helpers.parseRetryAfterMs(jqXHR),
+          detail: "HTTP 429 Too Many Requests",
+        };
+      }
+      if (status === 401 || status === 403) {
+        return {
+          type: "auth",
+          detail: "HTTP " + status,
+        };
+      }
+      if (status === 400 || status === 404 || status === 410 || status === 422) {
+        return {
+          type: "permanent",
+          detail: "HTTP " + status,
+        };
+      }
+      return {
+        type: "transient",
+        detail: pd.helpers.ajaxErrorMessage(jqXHR, textStatus, errorThrown),
+      };
+    },
+    formatDuration: function (ms) {
+      var totalSec = Math.max(0, Math.floor(ms / 1000));
+      var hrs = Math.floor(totalSec / 3600);
+      var mins = Math.floor((totalSec % 3600) / 60);
+      var secs = totalSec % 60;
+      var pad = function (n) {
+        return n < 10 ? "0" + n : String(n);
+      };
+      if (hrs > 0) {
+        return hrs + ":" + pad(mins) + ":" + pad(secs);
+      }
+      return mins + ":" + pad(secs);
     },
     ajaxErrorMessage: function (jqXHR, textStatus, errorThrown) {
       var parts = [],
@@ -594,11 +1412,11 @@ var pd = {
         );
         return {
           valid: !!confirmEmptyEdit,
-          reason:
-            confirmEmptyEdit ? "valid" :
-            "Please enter something to edit your comments / self posts to.",
+          reason: confirmEmptyEdit
+            ? "valid"
+            : "Please enter something to edit your comments / self posts to.",
         };
-      } else if (pd.filters.score && $("#pd_score-num").val() === "") {
+      } else if (pd.filters.score.enabled && $("#pd__score-num").val() === "") {
         return { valid: false, reason: "Please enter a score to filter with." };
       } else if (
         !(
@@ -654,7 +1472,7 @@ var pd = {
       for (var key in check) {
         if (!check[key]) {
           pd.task.info.ignoreReasons[key]++;
-          pd.task.items[0].pdIgnoreReasons = check;
+          item.pdIgnoreReasons = check;
         }
       }
       return (
@@ -667,7 +1485,7 @@ var pd = {
       );
     },
     csvEscape: function (str) {
-      return str.replace(/#/g, "%23").replace(/'/g, "`").replace(/"/g, '""');
+      return String(str).replace(/'/g, "`").replace(/"/g, '""');
     },
     csvCell: function (str) {
       return '"' + str + '",';
@@ -710,16 +1528,45 @@ var pd = {
   },
   actions: {
     page: {
+      resetSweep: function () {
+        pd.task.sweep = {
+          pagesFetched: 0,
+          itemsSeen: 0,
+          deletedInSweep: 0,
+          pageAfter: null,
+          pageDeletedCount: 0,
+          pageChildrenLen: 0,
+        };
+      },
       next: function () {
+        if (pd.rateLimiter.isStopped()) {
+          pd.ui.done();
+          return;
+        }
         if (pd.debugging && pd.task.info.donePages % 5 == 3) {
           pd.actions.page.shift();
         }
         if (pd.task.paths.sections.length > 0) {
           pd.ui.updateDisplay();
-          pd.actions.page.handle();
+          pd.actions.page.handle(0);
         } else {
           pd.ui.done();
         }
+      },
+      shiftSection: function () {
+        pd.setup.resetTimes();
+        pd.setup.resetSorts();
+        pd.task.paths.sections.splice(0, 1);
+        pd.actions.page.resetSweep();
+      },
+      shiftSort: function () {
+        pd.setup.resetTimes();
+        pd.task.paths.sorts.splice(0, 1);
+        if (pd.task.paths.sorts.length === 0) {
+          pd.setup.resetSorts();
+          pd.task.paths.sections.splice(0, 1);
+        }
+        pd.actions.page.resetSweep();
       },
       shift: function () {
         if (
@@ -735,6 +1582,7 @@ var pd = {
               pd.task.paths.sections.splice(0, 1);
             }
           }
+          pd.actions.page.resetSweep();
           return false;
         }
 
@@ -743,131 +1591,365 @@ var pd = {
           pd.setup.resetSorts();
           pd.task.paths.sections.splice(0, 1);
         }
+        pd.actions.page.resetSweep();
         return true;
       },
-      handle: function () {
-        pd.task.pageCalls++;
-        $.ajax({
-          url: pd.endpoints[pd.task.paths.sections[0]],
-          data: {
-            q:
-              pd.task.paths.sections[0] == "search"
-                ? "author:" +
-                  pd.config.user +
-                  (!pd.task.config.isRemovingPosts &&
-                  !pd.task.config.isExporting
-                    ? " self:1"
-                    : "")
-                : null,
-            after: pd.task.after,
-            sort: pd.task.paths.sorts[0],
-            t: pd.task.paths.timeframes[0],
-          },
-        }).then(
-          function (resp) {
-            if (resp.data) {
-              var children = resp.data.children;
-              pd.task.info.donePages++;
-              if (children.length > 0) {
-                pd.task.info.doneItems = 0;
-                pd.task.info.numItems = children.length;
-                pd.task.items = children;
-                pd.actions.children.handleGroup();
-              } else {
-                pd.task.after = "";
-                pd.actions.page.shift();
-                pd.actions.page.next();
+      finishSweep: function (endedNaturally) {
+        var section = pd.task.paths.sections[0],
+          sort = pd.task.paths.sorts[0],
+          sweep = pd.task.sweep,
+          after = pd.task.after;
+
+        pd.task.after = "";
+
+        // Rule B: If `new` is completely empty (or drained every single item with 0 left), skip rest of this section
+        if (
+          sort === "new" &&
+          endedNaturally &&
+          ((sweep.pagesFetched <= 1 && sweep.itemsSeen === 0) ||
+            (sweep.deletedInSweep > 0 && after === ""))
+        ) {
+          pd.actions.page.shiftSection();
+          pd.actions.page.next();
+          return;
+        }
+
+        // Rule D: On non-search listings, if `new` returned < 900 items naturally (never hit Reddit's ~1000 cap),
+        // we already saw the entire section — skip redundant hot/top/controversial sweeps
+        if (
+          section !== "search" &&
+          sort === "new" &&
+          endedNaturally &&
+          sweep.deletedInSweep === 0 &&
+          sweep.itemsSeen < 900
+        ) {
+          pd.actions.page.shiftSection();
+          pd.actions.page.next();
+          return;
+        }
+
+        // Rule C: On `top`/`controversial`, if a broader timeframe (e.g. `all`) ended naturally below ~1000 cap,
+        // narrower timeframes (`year`, `month`, `week`, `day`, `hour`) are strict subsets — skip them
+        if (
+          (sort === "top" || sort === "controversial") &&
+          endedNaturally &&
+          sweep.itemsSeen < 900
+        ) {
+          pd.actions.page.shiftSort();
+          pd.actions.page.next();
+          return;
+        }
+
+        pd.actions.page.shift();
+        pd.actions.page.next();
+      },
+      handle: function (attempt) {
+        attempt = attempt || 0;
+        if (pd.rateLimiter.isStopped()) {
+          pd.ui.done();
+          return;
+        }
+        var section = pd.task.paths.sections[0],
+          sort = pd.task.paths.sorts[0],
+          timeframe = pd.task.paths.timeframes[0];
+
+        var reqData = {
+          limit: 100,
+          raw_json: 1,
+          sort: sort,
+        };
+        if (pd.task.after) {
+          reqData.after = pd.task.after;
+        }
+        if (section === "search") {
+          reqData.q =
+            "author:" +
+            pd.config.user +
+            (!pd.task.config.isRemovingPosts && !pd.task.config.isExporting
+              ? " self:1"
+              : "");
+        }
+        if (sort === "top" || sort === "controversial") {
+          reqData.t = timeframe;
+        }
+
+        pd.rateLimiter.waitUntilReady("read", function () {
+          pd.task.info.pageCalls++;
+          $.ajax({
+            url: pd.endpoints[section],
+            data: reqData,
+          }).then(
+            function (resp, textStatus, jqXHR) {
+              pd.rateLimiter.updateFromResponse(jqXHR);
+              if (pd.rateLimiter.isStopped()) {
+                pd.ui.done();
+                return;
               }
-            } else {
-              pd.task.info.errors++;
-              if (
-                confirm(
-                  "Reddit seems to be under heavy load. Would you like to continue processing?"
-                )
-              ) {
-                pd.actions.page.shift();
-                pd.actions.page.handle();
+              if (resp && resp.data) {
+                pd.rateLimiter.onSuccess("read");
+                var children = resp.data.children || [];
+                pd.task.info.donePages++;
+                pd.task.sweep.pagesFetched++;
+                pd.task.sweep.pageAfter = resp.data.after || null;
+                pd.task.sweep.pageDeletedCount = 0;
+                pd.task.sweep.pageChildrenLen = children.length;
+                pd.task.sweep.itemsSeen += children.length;
+
+                if (children.length > 0) {
+                  pd.task.info.doneItems = 0;
+                  pd.task.info.numItems = children.length;
+                  pd.task.items = children;
+                  pd.actions.children.handleGroup();
+                } else {
+                  pd.actions.page.finishSweep(true);
+                }
               } else {
+                pd.actions.page.handleError(
+                  attempt,
+                  jqXHR,
+                  textStatus,
+                  "Empty data from Reddit"
+                );
+              }
+            },
+            function (jqXHR, textStatus, errorThrown) {
+              pd.rateLimiter.updateFromResponse(jqXHR);
+              if (pd.rateLimiter.isStopped()) {
+                pd.ui.done();
+                return;
+              }
+              pd.actions.page.handleError(
+                attempt,
+                jqXHR,
+                textStatus,
+                errorThrown
+              );
+            }
+          );
+        });
+      },
+      handleError: function (attempt, jqXHR, textStatus, errorThrown) {
+        var classified = pd.helpers.classifyError(
+          jqXHR,
+          textStatus,
+          errorThrown,
+          null
+        );
+
+        if (classified.type === "ratelimit") {
+          var waitMs = pd.rateLimiter.onRateLimited(
+            "read",
+            classified.waitMs,
+            attempt
+          );
+          if (attempt < 8) {
+            pd.rateLimiter.sleep(
+              waitMs,
+              "Rate limited fetching listing — retrying",
+              function () {
+                pd.actions.page.handle(attempt + 1);
+              }
+            );
+            return;
+          }
+          pd.task.info.errors++;
+          if (
+            confirm(
+              "Repeatedly rate limited getting " +
+                pd.task.paths.sections[0] +
+                " page" +
+                pd.helpers.ajaxErrorMessage(jqXHR, textStatus, errorThrown) +
+                ". Retry?"
+            )
+          ) {
+            pd.actions.page.handle(0);
+          } else {
+            pd.task.after = "";
+            pd.actions.page.shift();
+            pd.actions.page.next();
+          }
+          return;
+        }
+
+        if (classified.type === "auth") {
+          if (!pd.rateLimiter.state.modhashRefreshed) {
+            pd.rateLimiter.state.modhashRefreshed = true;
+            pd.helpers.refreshModhash().then(function (ok) {
+              if (ok) {
+                pd.actions.page.handle(attempt + 1);
+              } else {
+                pd.task.info.errors++;
+                pd.rateLimiter.stop();
+                alert(
+                  "Reddit returned an authentication error (" +
+                    classified.detail +
+                    "). Stopping safely so your account is not repeatedly queried. Please check your Reddit login and try again."
+                );
                 pd.ui.done();
               }
-            }
-          },
-          function () {
-            pd.task.info.errors++;
-            if (
-              confirm(
-                "Error getting " +
-                  pd.task.paths.sections[0] +
-                  " page. Would you like to retry?"
-              )
-            ) {
-              pd.actions.page.handle();
-            } else {
-              pd.actions.page.shift();
-              pd.actions.page.next();
-            }
+            });
+            return;
           }
-        );
+          pd.task.info.errors++;
+          pd.rateLimiter.stop();
+          alert(
+            "Reddit rejected access (" +
+              classified.detail +
+              "). Stopping safely. Please verify you are still logged in on old.reddit.com."
+          );
+          pd.ui.done();
+          return;
+        }
+
+        if (classified.type === "transient" && attempt < 4) {
+          var backoffMs =
+            3000 * Math.pow(2, attempt) + pd.rateLimiter.randomInt(500, 1500);
+          pd.rateLimiter.sleep(
+            backoffMs,
+            "Temporary error fetching listing — retrying",
+            function () {
+              pd.actions.page.handle(attempt + 1);
+            }
+          );
+          return;
+        }
+
+        // Permanent or exhausted retries: auto-skip this sweep instead of stalling unattended runs
+        pd.task.info.errors++;
+        if (typeof console !== "undefined" && console.warn) {
+          console.warn(
+            "[PDS] Skipping listing page after error:",
+            pd.task.paths.sections[0],
+            classified.detail
+          );
+        }
+        pd.task.after = "";
+        pd.actions.page.shift();
+        pd.actions.page.next();
       },
     },
     children: {
       handleGroup: function () {
+        if (pd.rateLimiter.isStopped()) {
+          pd.ui.done();
+          return;
+        }
         pd.ui.updateDisplay();
-        if (pd.task.items.length > 0) {
-          pd.actions.children.handleSingle();
+        while (pd.task.items.length > 0) {
+          var asyncStarted = pd.actions.children.handleSingle();
+          if (asyncStarted) {
+            return;
+          }
+          pd.ui.updateDisplay();
+        }
+        // Finished all items on this page — Rule A: avoid wasted trailing empty GET when Reddit already said after === null
+        var sweep = pd.task.sweep;
+        if (
+          (sweep.pageAfter === null && sweep.pageDeletedCount === 0) ||
+          (sweep.pagesFetched === 1 &&
+            sweep.pageChildrenLen < 100 &&
+            sweep.pageAfter === null)
+        ) {
+          pd.actions.page.finishSweep(true);
         } else {
           pd.actions.page.next();
         }
       },
+      // Returns true if an async action or sweep exit was triggered; false if item finished synchronously
       handleSingle: function () {
-        pd.ui.updateDisplay();
         var item = pd.task.items[0],
-          shouldBeActedOn = pd.helpers.shouldBeActedOn(item),
-          earlyExitNewItems =
-            pd.task.paths.sorts[0] == "new" &&
-            pd.filters.date.gt === true &&
-            pd.task.items[0].pdIgnoreReasons &&
-            !pd.task.items[0].pdIgnoreReasons.date;
+          name = item && item.data ? item.data.name : null;
+
+        // Per-run deduplication: skip items already deleted or ignored earlier in this run
+        if (name && pd.task.seen.deleted.has(name) && !item.pdDeleted) {
+          item.pdAlreadyHandled = true;
+          item.pdDeleted = true;
+          pd.actions.children.finishItem();
+          return false;
+        }
+        if (name && pd.task.seen.ignored.has(name)) {
+          item.pdAlreadyHandled = true;
+          item.pdIgnored = true;
+          pd.actions.children.finishItem();
+          return false;
+        }
+        if (name && pd.task.seen.edited.has(name) && !item.pdEdited) {
+          item.pdEdited = true;
+          item.pdPreEdited = true;
+        }
+
+        // Only evaluate filters once per item (when returning from edit -> delete, item is already approved)
+        var shouldBeActedOn;
+        if (typeof item.pdFilterPassed === "boolean") {
+          shouldBeActedOn = item.pdFilterPassed;
+        } else {
+          shouldBeActedOn = pd.helpers.shouldBeActedOn(item);
+          item.pdFilterPassed = shouldBeActedOn;
+        }
+
+        var earlyExitNewItems =
+          pd.task.paths.sorts[0] == "new" &&
+          pd.filters.date.gt === true &&
+          item.pdIgnoreReasons &&
+          !item.pdIgnoreReasons.date;
 
         if (earlyExitNewItems) {
-          console.log("Skipping the rest of the things sorted by new");
-          pd.task.items[0].pdIgnored = true;
+          if (typeof console !== "undefined" && console.log) {
+            console.log("Skipping the rest of the things sorted by new");
+          }
+          item.pdIgnored = true;
+          if (name) {
+            pd.task.seen.ignored.add(name);
+          }
           pd.actions.children.finishItem();
+          pd.task.after = "";
           pd.actions.page.shift();
           pd.actions.page.next();
+          return true;
         } else if (shouldBeActedOn) {
           if (
             !item.pdEdited &&
             (item.data.is_self || item.kind == "t1") &&
             pd.task.config.isEditing
           ) {
-            pd.actions.edit(item);
+            pd.actions.edit(item, 0);
+            return true;
           } else if (
             !item.pdDeleted &&
             ((item.kind == "t3" && pd.task.config.isRemovingPosts) ||
               (item.kind == "t1" && pd.task.config.isRemovingComments))
           ) {
-            pd.actions.delete(item);
+            pd.actions.delete(item, 0);
+            return true;
           } else {
             pd.actions.children.finishItem();
-            pd.actions.children.handleGroup();
+            return false;
           }
         } else {
-          pd.task.items[0].pdIgnored = true;
+          item.pdIgnored = true;
+          if (name) {
+            pd.task.seen.ignored.add(name);
+          }
           pd.actions.children.finishItem();
-          pd.actions.children.handleGroup();
+          return false;
         }
       },
       finishItem: function () {
-        pd.task.after = pd.task.items[0].pdDeleted
-          ? pd.task.after
-          : pd.task.items[0].data.name;
+        var item = pd.task.items[0];
+        // Advance `after` unless this item was freshly deleted (in which case remaining items shift up).
+        // If it was a stale already-deleted cache entry (`pdAlreadyHandled`), advance `after` to avoid looping!
+        pd.task.after =
+          item.pdDeleted && !item.pdAlreadyHandled
+            ? pd.task.after
+            : item.data.name;
         pd.task.info.doneItems++;
-        pd.task.info.deleted += pd.task.items[0].pdDeleted ? 1 : 0;
-        pd.task.info.edited += pd.task.items[0].pdEdited ? 1 : 0;
-        pd.task.info.ignored += pd.task.items[0].pdIgnored ? 1 : 0;
-        if (pd.task.config.isExporting && !pd.task.items[0].pdIgnored) {
-          pd.actions.children.exportItem(pd.task.items[0]);
+        if (!item.pdAlreadyHandled) {
+          pd.task.info.deleted += item.pdDeleted ? 1 : 0;
+          pd.task.info.edited += item.pdEdited && !item.pdPreEdited ? 1 : 0;
+          pd.task.info.ignored += item.pdIgnored ? 1 : 0;
+          if (pd.task.config.isExporting && !item.pdIgnored) {
+            pd.actions.children.exportItem(item);
+          }
         }
         pd.task.items.splice(0, 1);
       },
@@ -883,7 +1965,7 @@ var pd = {
           pd.exportItems.push(str);
         }
 
-        if (pd.exportIds.indexOf(item.data.id) == -1) {
+        if (!pd.exportIdSet.has(item.data.id)) {
           str = "";
           str += pd.helpers.csvCell(
             pd.helpers.csvEscape(item.data.title ? item.data.title : "")
@@ -916,99 +1998,327 @@ var pd = {
           );
           pd.exportItems.push(str);
           pd.exportIds.push(item.data.id);
+          pd.exportIdSet.add(item.data.id);
           pd.task.info.exported++;
         }
       },
     },
-    delete: function (item) {
-      setTimeout(() => {
-        if (pd.performActions) {
-          $.ajax({
-            url: "/api/del",
-            method: "post",
-            headers: pd.helpers.apiHeaders(),
-            data: {
-              id: item.data.name,
-              executed: "deleted",
-              uh: pd.config.uh,
-              renderstyle: "html",
-            },
-          }).then(
+    handleActionError: function (
+      channel,
+      item,
+      attempt,
+      jqXHR,
+      textStatus,
+      errorThrown,
+      jsonErr
+    ) {
+      var classified = pd.helpers.classifyError(
+        jqXHR,
+        textStatus,
+        errorThrown,
+        jsonErr
+      );
+      var itemLabel = item.kind == "t3" ? "post" : "comment";
+
+      if (classified.type === "ratelimit") {
+        var waitMs = pd.rateLimiter.onRateLimited(
+          channel,
+          classified.waitMs,
+          attempt
+        );
+        if (attempt < 8) {
+          pd.rateLimiter.sleep(
+            waitMs,
+            "Reddit rate limit on " + channel + " — pausing safely",
             function () {
-              pd.task.items[0].pdDeleted = true;
-              pd.actions.children.handleSingle();
-            },
-            function (jqXHR, textStatus, errorThrown) {
-              pd.task.info.errors++;
-              if (
-                confirm(
-                  "Error deleting " +
-                    (item.kind == "t3" ? "post" : "comment") +
-                    pd.helpers.ajaxErrorMessage(jqXHR, textStatus, errorThrown) +
-                    "\n\nWould you like to retry?"
-                )
-              ) {
-                pd.actions.children.handleSingle();
-              } else {
-                pd.actions.children.finishItem();
-                pd.actions.children.handleGroup();
-              }
+              pd.actions[channel](item, attempt + 1);
             }
           );
-        } else {
-          pd.task.items[0].pdDeleted = true;
-          pd.task.after = pd.task.items[0].data.name;
-          pd.actions.children.handleSingle();
+          return;
         }
-      }, 5000);
+        pd.task.info.errors++;
+        if (
+          confirm(
+            "Repeatedly rate limited while " +
+              (channel === "edit" ? "editing " : "deleting ") +
+              itemLabel +
+              " (" +
+              classified.detail +
+              ")\n\nWould you like to retry?"
+          )
+        ) {
+          pd.actions[channel](item, 0);
+        } else {
+          pd.actions.skipFailedAction(channel, item);
+        }
+        return;
+      }
+
+      if (classified.type === "auth") {
+        if (!pd.rateLimiter.state.modhashRefreshed) {
+          pd.rateLimiter.state.modhashRefreshed = true;
+          pd.rateLimiter.setStatus("Refreshing Reddit session token...");
+          pd.helpers.refreshModhash().then(function (ok) {
+            if (ok) {
+              pd.actions[channel](item, attempt + 1);
+            } else {
+              pd.task.info.errors++;
+              pd.rateLimiter.stop();
+              alert(
+                "Reddit rejected authentication while " +
+                  (channel === "edit" ? "editing " : "deleting ") +
+                  itemLabel +
+                  " (" +
+                  classified.detail +
+                  "). Stopping immediately to keep your account safe. Please check your Reddit login and reload old.reddit.com."
+              );
+              pd.ui.done();
+            }
+          });
+          return;
+        }
+        pd.task.info.errors++;
+        pd.rateLimiter.stop();
+        alert(
+          "Reddit authentication failed (" +
+            classified.detail +
+            "). Stopping immediately to avoid triggering account security flags."
+        );
+        pd.ui.done();
+        return;
+      }
+
+      if (classified.type === "transient" && attempt < 4) {
+        var backoffMs =
+          3000 * Math.pow(2, attempt) + pd.rateLimiter.randomInt(500, 1500);
+        pd.rateLimiter.sleep(
+          backoffMs,
+          "Temporary error on " + channel + " — retrying",
+          function () {
+            pd.actions[channel](item, attempt + 1);
+          }
+        );
+        return;
+      }
+
+      // Permanent error (e.g. locked/archived/deleted) or retries exhausted: log & auto-skip
+      pd.task.info.errors++;
+      if (typeof console !== "undefined" && console.warn) {
+        console.warn(
+          "[PDS] Auto-skipping " + channel + " for " + item.data.name + ":",
+          classified.detail
+        );
+      }
+      pd.actions.skipFailedAction(channel, item);
     },
-    edit: function (item) {
-      setTimeout(() => {
-        if (pd.performActions) {
-          var editString = pd.task.config.editText ||
-            pd.editStrings[Math.floor(Math.random() * pd.editStrings.length)];
-          $.ajax({
-            url: "/api/editusertext",
-            method: "post",
-            headers: pd.helpers.apiHeaders(),
-            data: {
-              api_type: "json",
-              thing_id: item.data.name,
-              text: editString,
-              id: "#form-" + item.data.name,
-              r: item.data.subreddit,
-              uh: pd.config.uh,
-              renderstyle: "html",
-            },
-          }).then(
-            function () {
-              pd.task.items[0].pdEdited = true;
-              pd.actions.children.handleSingle();
-            },
-            function (jqXHR, textStatus, errorThrown) {
-              pd.task.info.errors++;
-              if (
-                !confirm(
-                  "Error editing " +
-                    (item.kind == "t3" ? "post" : "comment") +
-                    pd.helpers.ajaxErrorMessage(jqXHR, textStatus, errorThrown) +
-                    "\n\nWould you like to retry?"
-                )
-              ) {
-                item.pdEdited = true;
-              }
-              pd.actions.children.handleSingle();
+    skipFailedAction: function (channel, item) {
+      if (channel === "edit") {
+        item.pdEdited = true;
+        item.pdPreEdited = true; // Do not count failed edit as edited
+        pd.actions.children.handleGroup();
+      } else {
+        pd.actions.children.finishItem();
+        pd.actions.children.handleGroup();
+      }
+    },
+    delete: function (item, attempt) {
+      attempt = attempt || 0;
+      if (pd.rateLimiter.isStopped()) {
+        pd.ui.done();
+        return;
+      }
+      if (!pd.performActions) {
+        setTimeout(function () {
+          item.pdDeleted = true;
+          item.pdAlreadyHandled = false;
+          pd.task.seen.deleted.add(item.data.name);
+          pd.task.sweep.pageDeletedCount++;
+          pd.task.sweep.deletedInSweep++;
+          pd.task.after = item.data.name;
+          pd.actions.children.handleGroup();
+        }, 0);
+        return;
+      }
+
+      pd.rateLimiter.waitUntilReady("delete", function () {
+        $.ajax({
+          url: "/api/del",
+          method: "post",
+          headers: pd.helpers.apiHeaders(),
+          data: {
+            id: item.data.name,
+            executed: "deleted",
+            uh: pd.config.uh,
+            renderstyle: "html",
+          },
+        }).then(
+          function (resp, textStatus, jqXHR) {
+            pd.rateLimiter.updateFromResponse(jqXHR);
+            if (pd.rateLimiter.isStopped()) {
+              pd.ui.done();
+              return;
             }
-          );
-        } else {
-          pd.task.items[0].pdEdited = true;
-          pd.actions.children.handleSingle();
-        }
-      }, 5000);
+            var jsonErr = pd.helpers.extractJsonError(resp);
+            if (jsonErr) {
+              pd.actions.handleActionError(
+                "delete",
+                item,
+                attempt,
+                jqXHR,
+                textStatus,
+                null,
+                jsonErr
+              );
+              return;
+            }
+            pd.rateLimiter.onSuccess("delete");
+            item.pdDeleted = true;
+            pd.task.seen.deleted.add(item.data.name);
+            pd.task.sweep.pageDeletedCount++;
+            pd.task.sweep.deletedInSweep++;
+            pd.actions.children.handleGroup();
+          },
+          function (jqXHR, textStatus, errorThrown) {
+            pd.rateLimiter.updateFromResponse(jqXHR);
+            if (pd.rateLimiter.isStopped()) {
+              pd.ui.done();
+              return;
+            }
+            pd.actions.handleActionError(
+              "delete",
+              item,
+              attempt,
+              jqXHR,
+              textStatus,
+              errorThrown,
+              null
+            );
+          }
+        );
+      });
+    },
+    edit: function (item, attempt) {
+      attempt = attempt || 0;
+      if (pd.rateLimiter.isStopped()) {
+        pd.ui.done();
+        return;
+      }
+      if (!pd.performActions) {
+        setTimeout(function () {
+          item.pdEdited = true;
+          pd.task.seen.edited.add(item.data.name);
+          pd.actions.children.handleGroup();
+        }, 0);
+        return;
+      }
+
+      pd.rateLimiter.waitUntilReady("edit", function () {
+        var editString =
+          pd.task.config.editText ||
+          pd.editStrings[Math.floor(Math.random() * pd.editStrings.length)];
+        $.ajax({
+          url: "/api/editusertext",
+          method: "post",
+          headers: pd.helpers.apiHeaders(),
+          data: {
+            api_type: "json",
+            thing_id: item.data.name,
+            text: editString,
+            id: "#form-" + item.data.name,
+            r: item.data.subreddit,
+            uh: pd.config.uh,
+            renderstyle: "html",
+          },
+        }).then(
+          function (resp, textStatus, jqXHR) {
+            pd.rateLimiter.updateFromResponse(jqXHR);
+            if (pd.rateLimiter.isStopped()) {
+              pd.ui.done();
+              return;
+            }
+            var jsonErr = pd.helpers.extractJsonError(resp);
+            if (jsonErr) {
+              pd.actions.handleActionError(
+                "edit",
+                item,
+                attempt,
+                jqXHR,
+                textStatus,
+                null,
+                jsonErr
+              );
+              return;
+            }
+            pd.rateLimiter.onSuccess("edit");
+            item.pdEdited = true;
+            pd.task.seen.edited.add(item.data.name);
+            pd.actions.children.handleGroup();
+          },
+          function (jqXHR, textStatus, errorThrown) {
+            pd.rateLimiter.updateFromResponse(jqXHR);
+            if (pd.rateLimiter.isStopped()) {
+              pd.ui.done();
+              return;
+            }
+            pd.actions.handleActionError(
+              "edit",
+              item,
+              attempt,
+              jqXHR,
+              textStatus,
+              errorThrown,
+              null
+            );
+          }
+        );
+      });
     },
   },
   ui: {
+    updateStatusBar: function () {
+      var st = pd.rateLimiter.state;
+      if (!st) {
+        return;
+      }
+      $("#pd__status-text").text(st.statusText || "Running...");
+      var elapsedMs = Math.max(1, Date.now() - st.startedAt);
+      var elapsedMin = elapsedMs / 60000;
+      var ratePerMin =
+        st.completedWrites > 0 && elapsedMin > 0.05
+          ? Math.round(st.completedWrites / elapsedMin)
+          : "--";
+      $("#pd__metric-rate").text("Pace: " + ratePerMin + " actions/min");
+      $("#pd__metric-elapsed").text(
+        "Elapsed: " + pd.helpers.formatDuration(elapsedMs)
+      );
+
+      var live = pd.rateLimiter.getLiveHeaders();
+      if (live) {
+        $("#pd__metric-budget").text(
+          "API Budget: " +
+            Math.floor(live.remaining) +
+            " left (resets in " +
+            Math.ceil(live.resetRemainingSec || 0) +
+            "s)"
+        );
+      } else {
+        $("#pd__metric-budget").text("API Budget: Adaptive");
+      }
+
+      if (st.totalRateLimits > 0) {
+        $("#pd__metric-429")
+          .removeClass("hidden")
+          .text("Rate limits handled: " + st.totalRateLimits);
+      }
+    },
     updateDisplay: function () {
+      var section = pd.task.paths.sections[0] || "done",
+        sort = pd.task.paths.sorts[0] || "",
+        timeframe =
+          sort === "top" || sort === "controversial"
+            ? "/" + (pd.task.paths.timeframes[0] || "")
+            : "";
+
       $("#pd__central h2")
         .first()
         .html(
@@ -1016,17 +2326,16 @@ var pd = {
             pd.version +
             " <br/>" +
             "<small>" +
-            pd.task.paths.sections[0] +
-            "/" +
-            pd.task.paths.sorts[0] +
-            "/" +
-            pd.task.paths.timeframes[0] +
+            section +
+            (sort ? "/" + sort + timeframe : "") +
             "</small>"
         );
-      pd.task.info.numPages =
+      pd.task.info.numPages = Math.max(
+        1,
         pd.task.info.donePages +
-        (pd.task.paths.sections.length - 1) * 4 +
-        pd.task.paths.sorts.length;
+          Math.max(0, pd.task.paths.sections.length - 1) * 4 +
+          pd.task.paths.sorts.length
+      );
       $("#progress_page .bar").css(
         "width",
         Math.round((1000 * pd.task.info.donePages) / pd.task.info.numPages) /
@@ -1095,9 +2404,16 @@ var pd = {
         pd.task.info.edited +
         pd.task.info.deleted +
         pd.task.info.donePages;
-      document.title = pd.config.user + " | " + pd.task.info.ajaxCalls;
+      var prefix = pd.rateLimiter.isPaused() ? "[PAUSED] " : "";
+      document.title = prefix + pd.config.user + " | " + pd.task.info.ajaxCalls;
+      pd.ui.updateStatusBar();
     },
     done: function () {
+      if (window.pd_processing === false && $("#pd__central .complete").is(":visible")) {
+        return;
+      }
+      pd.rateLimiter.cancelActiveSleep();
+      pd.rateLimiter.teardownWorker();
       pd.ui.updateDisplay();
       window.pd_processing = false;
       document.title =
@@ -1107,18 +2423,40 @@ var pd = {
         .first()
         .text("Power Delete Suite v" + pd.version);
 
+      var elapsedStr =
+        pd.rateLimiter.state && pd.rateLimiter.state.startedAt
+          ? " in " +
+            pd.helpers.formatDuration(
+              Date.now() - pd.rateLimiter.state.startedAt
+            )
+          : "";
+      var rlNote =
+        pd.rateLimiter.state && pd.rateLimiter.state.totalRateLimits > 0
+          ? " (auto-handled " +
+            pd.rateLimiter.state.totalRateLimits +
+            " rate-limit pause" +
+            (pd.rateLimiter.state.totalRateLimits === 1 ? "" : "s") +
+            ")"
+          : "";
+
       if (
         pd.task.info.edited + pd.task.info.deleted > 0 ||
         pd.task.config.isExporting
       ) {
         $("#pd__central .complete .summary").html(
-          "<p>Completed after making " +
+          "<p>Completed" +
+            elapsedStr +
+            " after making " +
             pd.task.info.ajaxCalls +
-            ' calls to the reddit servers.</p> <p>If you need to re run the script, <a class="restart">click here to go back to the beginning!</a></p>'
+            " calls to the reddit servers" +
+            rlNote +
+            '.</p> <p>If you need to re run the script, <a class="restart">click here to go back to the beginning!</a></p>'
         );
       } else {
         $("#pd__central .complete .summary").html(
-          "<p>All Done! It seems like all " +
+          "<p>All Done" +
+            elapsedStr +
+            "! It seems like all " +
             pd.task.info.ignored +
             ' items we came across were ignored.</p> <p>If you need to re run the script, <a class="restart">click here to go back to the beginning!</a></p>'
         );
@@ -1127,28 +2465,39 @@ var pd = {
         pd.init();
       });
 
-      var numSubs = $("#pd__sub-list input:checked").length;
       $("#pd__sub-list input").prop("checked", false);
-      var debugInfo =
-        JSON.stringify($("#pd__form").serializeArray()) +
-        " number of subreddits: " +
-        numSubs;
 
       $("#pd__central .complete .goodbye").html(
         '<hr/><h3 class="submit-bug">' +
           "<div>Having trouble?</div>" +
-          '<div><a href="https://www.reddit.com/message/compose?to=j0be&subject=PowerDeleteSuite%20Config&message=' +
-          encodeURIComponent(debugInfo) +
-          '" target="_blank">Send /u/j0be a message with your current settings.</a></div>' +
+          '<div><a href="' +
+          pd.repoUrl +
+          '/issues" target="_blank">Open an issue on GitHub (aynden/reddit-deletovac).</a></div>' +
           "<div><small>(for privacy, subreddit list is not included)</small></div>" +
           "</h3>"
       );
 
       if (pd.task.config.isExporting && pd.exportItems.length > 0) {
+        var csvContent = pd.exportItems.join("\n");
+        var downloadHref;
+        if (
+          typeof Blob !== "undefined" &&
+          typeof URL !== "undefined" &&
+          typeof URL.createObjectURL === "function"
+        ) {
+          var blob = new Blob([csvContent], {
+            type: "text/csv;charset=utf-8;",
+          });
+          pd.exportBlobUrl = URL.createObjectURL(blob);
+          downloadHref = pd.exportBlobUrl;
+        } else {
+          downloadHref =
+            "data:text/csv;charset=utf-8," + encodeURIComponent(csvContent);
+        }
         $("#pd__central .complete .goodbye").prepend(
-          '<hr/><a class="export-button" href=\'data:text/csv;charset=utf-8,' +
-            pd.exportItems.join("%0A") +
-            '\' download="PowerDeleteSuiteExport.csv">Download Exported Items</a>'
+          '<hr/><a class="export-button" href="' +
+            downloadHref +
+            '" download="PowerDeleteSuiteExport.csv">Download Exported Items</a>'
         );
       }
 
@@ -1158,8 +2507,9 @@ var pd = {
   },
   error: function () {
     var reset = confirm(
-      "We ran into an error. Why not tell /u/j0be what you were doing to break it?\r\n\r\nWould you like to restart the script?"
+      "We ran into an error.\r\n\r\nWould you like to restart the script?"
     );
+    pd.rateLimiter.stop();
     window.pd_processing = false;
     if (reset) {
       pd.init();
@@ -1168,5 +2518,9 @@ var pd = {
   },
   performActions: true,
   debugging: false,
+  exportBlobUrl: null,
 };
-pd.init();
+if (typeof window !== "undefined" && !window.__PD_NO_AUTOINIT__) {
+  pd.init();
+}
+

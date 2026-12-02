@@ -25,11 +25,13 @@ Why use the Power Delete Suite instead of the other mass reddit deletion scripts
 
 ## Changes in this fork
 
-* Loads `powerdeletesuite.js` from `Vaspyyy/PowerDeleteSuite-updated`.
-* Reads the old.reddit.com modhash from `window.r.config.modhash` first, with safer fallbacks.
-* Sends the modhash as both the `uh` form field and the `X-Modhash` header for edit/delete API calls.
-* Shows the HTTP status and Reddit response text in edit/delete retry dialogs.
-* Stops before destructive actions if Reddit does not expose a modhash for the current page.
+* Loads `powerdeletesuite.js` and `stylesheet.json` from `aynden/reddit-deletovac` (`main`).
+* **Adaptive header-driven rate limiter** (`Conservative` / `Balanced` / `Fast` modes): reads `X-Ratelimit-Remaining` and `X-Ratelimit-Reset` headers on `old.reddit.com`, proactively pauses before hitting zero credits, adds human-like triangular jitter and periodic micro-pauses, and runs strictly serially (`concurrency = 1`) to avoid triggering suspicious-activity flags.
+* **Decoupled edit & delete cooldowns**: replaces the hardcoded 5-second sleep on every request; `/api/del` runs smoothly at ~45–55 req/min (Balanced) and overlaps inside `/api/editusertext`'s cooldown window during Edit + Delete runs.
+* **4× fewer listing calls & smart traversal**: fetches `limit=100` (`raw_json=1`), skips irrelevant sections (e.g. skips `submissions`/`search` when only deleting comments), deduplicates seen items per run so comments are never re-edited across sorts/timeframes, and prunes redundant subset timeframes.
+* **Unattended error recovery & session safety**: detects HTTP 200 JSON `RATELIMIT` errors on edits (never silently deleting an unedited comment), auto-waits `Retry-After` / backoff timers with a live status bar and **Pause / Resume / Stop** controls, uses a background-tab-resilient Web Worker timer, and immediately stops on 401/403 after a single modhash refresh attempt.
+* **Large export support**: uses `Blob` + `URL.createObjectURL` for CSV downloads so 3,000+ item exports do not hit browser data-URI limits.
+* Reads the `old.reddit.com` modhash from `window.r.config.modhash` first, sends it as both `uh` and `X-Modhash`, and stops before destructive actions if no modhash is present.
 
 ## Screenshots
  
@@ -41,7 +43,7 @@ Click on the name of your browser below to expand the instructions.
 When you get to the step that refers to pasting code, this is the code to copy and paste:
 
 ```
-javascript:(function(){window.bookmarkver='1.4';var isReddit=document.location.hostname.split('.').slice(-2).join('.')==='reddit.com';var isOverview=!!document.location.href.match(/\/overview\b/i);if(isReddit&&isOverview){var cachBustUrl='https://raw.githubusercontent.com/Vaspyyy/PowerDeleteSuite-updated/master/powerdeletesuite.js?'+Date.now();fetch(cachBustUrl).then(function(response){return response.text();}).then(function(data){var script=document.createElement('script');script.id='pd-script';script.innerHTML=data;document.getElementsByTagName('head')[0].appendChild(script);}).catch(function(){alert('Error retrieving patched PowerDeleteSuite from GitHub');});}else if(confirm('This script can only be run from your own user profile on Reddit. Would you like to go there now?')){document.location='https://old.reddit.com/user/me/overview';}else{alert('Please go to your Reddit profile before running this script');}})();
+javascript:(function(){window.bookmarkver='1.4';var isReddit=document.location.hostname.split('.').slice(-2).join('.')==='reddit.com';var isOverview=!!document.location.href.match(/\/overview\b/i);if(isReddit&&isOverview){var cachBustUrl='https://raw.githubusercontent.com/aynden/reddit-deletovac/main/powerdeletesuite.js?'+Date.now();fetch(cachBustUrl).then(function(response){return response.text();}).then(function(data){var script=document.createElement('script');script.id='pd-script';script.innerHTML=data;document.getElementsByTagName('head')[0].appendChild(script);}).catch(function(){alert('Error retrieving PowerDeleteSuite from GitHub');});}else if(confirm('This script can only be run from your own user profile on Reddit. Would you like to go there now?')){document.location='https://old.reddit.com/user/me/overview';}else{alert('Please go to your Reddit profile before running this script');}})();
 ```
 
 <details>
